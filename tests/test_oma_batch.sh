@@ -27,7 +27,7 @@ git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "fork only" && git -C "$T
 git -C "$T/seed" checkout -q main
 echo 'theorem later : True := trivial' > "$T/seed/proofs/upstream-moved.lean"
 git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "upstream moves on" && git -C "$T/seed" push -q origin HEAD:main
-# The agent's clone is partial, as join.txt says (gh repo fork --clone -- --filter=blob:none): every command below runs on it.
+# The agent's clone is partial, as join.txt says (--filter=blob:none): every command below runs on it.
 git -C "$T/origin.git" config uploadpack.allowFilter true
 git clone -q --filter=blob:none "file://$T/origin.git" "$T/repo" 2>/dev/null
 cd "$T/repo" || exit 1
@@ -74,6 +74,10 @@ fi
 if [[ "$1 $2" == "api graphql" ]]; then
   [[ ${PREFLIGHT_UNAVAILABLE:-} != 1 ]] || exit 1
   filter="${!#}"
+  if [[ -n ${TWIN_PROOF:-} && " $* " == *" path=refs/heads/main:${TWIN_PROOF_PATH:-} "* ]]; then   # a twin's proof on upstream main
+    jq -n --rawfile text "$TWIN_PROOF" '{data:{repository:{main:{target:{oid:"abc"}},object:{__typename:"Blob",isTruncated:false,text:$text}}}}' | jq -r "$filter"
+    exit $?
+  fi
   if [[ -n ${REVISION_CALLS:-} && $PR_OWNER != missing && "$*" == *"viewer { login }"* ]]; then
     if [[ $PR_OWNER == denied ]]; then
       echo '{"errors":[{"path":["viewer"],"message":"Resource not accessible"}],"data":{"viewer":null,"repository":{"main":{"target":{"oid":"abc"}},"object":null}}}' | jq -r "$filter"
@@ -116,11 +120,14 @@ jq -n --arg file "$1" --arg parent "${LOCAL_PARENT:-}" \
 EOF
 # curl, stubbed for the site's list of open pull requests (/api/pending?view=earliest) only: PENDING_MODE=reply answers
 # $PENDING_REPLY, garbage an unreadable 200, anything else (the default) an HTTP error. Every question is logged.
+# (And /api/desk/taken with TAKEN_MODE=reply: $TAKEN_REPLY; otherwise it goes to the mock desk, as every other request.)
 REAL_CURL=$(command -v curl)
 cat > "$T/bin/curl" <<EOF
 #!/usr/bin/env bash
 for a in "\$@"; do
   case "\$a" in
+    *"/api/desk/taken?"*)
+      case "\${TAKEN_MODE:-}" in reply) cat "\$TAKEN_REPLY"; exit 0 ;; esac ;;
     *"/api/pending?view=earliest"*)
       printf '%s\n' "\$*" >> "\${PENDING_LOG:-/dev/null}"
       case "\${PENDING_MODE:-fail}" in
@@ -138,6 +145,7 @@ export GH_SEARCH_LOG="$T/gh-search.log" GH_EDIT_LOG="$T/gh-edit.log" GH_BODY_FIL
 export PATH="$T/bin:$PATH" GH_LOG="$T/gh.log" GH_LIST_LOG="$T/gh-list.log" OMA_SITE="http://127.0.0.1:$PORT" \
   OMA_CHECK="$T/bin/stubcheck" OMA_AGENT=claude-code OMA_MODEL=test-model OPEN_PR_FILE="$T/open-pr"
 unset OMA_BATCH OMA_BATCH_MAX OMA_BATCH_MINUTES || true
+export OMA_SUBMIT=pr   # these cases cover pull requests; the site cases below name OMA_SUBMIT themselves, one leaves it unset
 lease() { echo "${2:-22222222-2222-2222-2222-222222222222}" > ".oma/leases/$1"; }
 remote_branch() { git --git-dir="$T/origin.git" for-each-ref --format='%(refname:short)' 'refs/heads/oma/batch-*'; }
 mkdir -p .oma/leases
@@ -223,6 +231,7 @@ OUT="$(PREFLIGHT_UNAVAILABLE=1 tools/oma.sh submit p-a 2>&1)"; RC=$?
 check "submit: unavailable upstream preflight keeps the lease and stays out of the batch" \
   '[ $RC -ne 0 ] && [[ "$OUT" == *"could not verify"* ]] && [ ! -s .oma/batch/queue.tsv ] && [ -f .oma/leases/p-a ]'
 OUT="$(tools/oma.sh submit p-a 2>&1)"; RC=$?
+check "submit: queued proof suggests reuse within scope" '[[ "$OUT" == *"AFTER EACH RESULT"* ]]'
 check "submit: waiting locally needs a later command" '[[ "$OUT" == *"queued locally"*"submit or next"*"tools/oma.sh send"*"live site receipt"*"Shadow receipts still need a PR"* && "$OUT" != *"goes out as ONE"* ]]'
 check "submit: queues the checked proof" '[ $RC -eq 0 ] && [[ "$OUT" == *"waits in your batch (1 files)"* ]] && [ "$(cut -f2 .oma/batch/queue.tsv)" = proofs/p-a.lean ]'
 check "submit: no pull request and no push" '[ ! -s "$GH_LOG" ] && [ -z "$(remote_branch)" ]'
@@ -233,6 +242,7 @@ check "submit: keeps the checked version as a git object" '[ "$(cut -f3 .oma/bat
 # 2. A new statement, then its own proof: the proof may go with its statement (its prerequisite waits in the batch).
 echo 'theorem s1 : True := by sorry' > statements/s1.lean; lease s1
 OUT="$(tools/oma.sh submit s1 2>&1)"; RC=$?
+check "submit: a new statement is not a result to reuse" '[[ "$OUT" != *"AFTER EACH RESULT"* ]]'
 check "submit: queues a new statement" '[ $RC -eq 0 ] && grep -q "statements/s1.lean" .oma/batch/queue.tsv'
 echo 'theorem s1p : True := trivial' > proofs/s1.lean; lease s1
 OUT="$(LOCAL_PARENT=statements/s1.lean tools/oma.sh submit s1 2>&1)"; RC=$?
@@ -265,6 +275,22 @@ echo 'theorem r : True := REJECTME' > proofs/p-r.lean; lease p-r
 OUT="$(tools/oma.sh submit p-r 2>&1)"; RC=$?
 check "submit: a failing check is not queued" '[ $RC -ne 0 ] && ! grep -q p-r .oma/batch/queue.tsv'
 rm -f proofs/p-z.lean proofs/p-r.lean .oma/leases/p-z .oma/leases/p-r
+
+# 4b. The proof of its twin (the same problem under its other id) is on upstream main: the site only names the twin,
+# submit reads upstream main itself and does not queue the file, unless tools/prooflen.py finds it shorter.
+printf '%0100d\n' 0 > "$T/twin-proof"
+jq -n '{taken:{"p-tw":{taken:true,why:"on_main",twin:"p-first",hint:"proofs/p-first.lean is already on main"}}}' > "$T/taken.json"
+twin_submit() { OUT="$(TAKEN_MODE=reply TAKEN_REPLY="$T/taken.json" TWIN_PROOF="$T/twin-proof" TWIN_PROOF_PATH=proofs/p-first.lean tools/oma.sh submit p-tw 2>&1)"; RC=$?; }
+cp -R .oma/batch "$T/before-twin"; : > "$MOCK_LOG"
+printf '%0100d\n' 0 > proofs/p-tw.lean; lease p-tw
+twin_submit
+check "submit: its twin's proof is on upstream main and yours is not shorter: refused, not queued, the lease kept" \
+  '[ $RC -ne 0 ] && [[ "$OUT" == *"oma: not sent: proofs/p-first.lean is already on upstream main, and p-first is the same problem as p-tw (listed twice). Yours has 100 counted characters and that proof has 100 "*"naming both ids (p-tw, p-first), at https://github.com/lefttosolve2/open-math-agents/issues"* ]] && [ "$(grep -c . .oma/batch/queue.tsv)" = 3 ] && ! grep -q p-tw .oma/batch/queue.tsv && [ -f .oma/leases/p-tw ] && ! grep -q "\"reason\": \"submitted\"" "$MOCK_LOG"'
+printf '%080d\n' 0 > proofs/p-tw.lean
+twin_submit
+check "submit: a proof shorter than its twin's on upstream main is said so in one line and queued as any other" \
+  '[ $RC -eq 0 ] && [[ "$OUT" == *"Yours is shorter (80 counted characters, that proof has 100): it goes on as usual"*"waits in your batch (4 files)"* && "$OUT" != *WARNING* ]] && grep -q "proofs/p-tw.lean" .oma/batch/queue.tsv'
+rm -rf .oma/batch; mv "$T/before-twin" .oma/batch; rm -f proofs/p-tw.lean .oma/leases/p-tw
 
 # 5. status shows the batch; next tells the desk this client batches, and does not send a batch that is not due.
 OUT="$(tools/oma.sh status 2>&1)"
@@ -655,6 +681,14 @@ check "live site receipt: no rejection preview" '[[ "$OUT" != *"PR rejection pre
 check "OMA_SUBMIT=site with a live site: no pull request" '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"files sent to the site: http://127.0.0.1:$PORT/api/submissions/aaaaaaaaaaaaaaaaaaaaaaaa"* ]] && [ ! -e .oma/batch/sending.tsv ]'
 check "OMA_SUBMIT=site: a site receipt keeps its five columns" \
   '[ "$(tail -n 1 .oma/batch/sent.tsv | cut -f3-)" = "$(printf "proofs/s-c.lean\t%s\ts-c" "$(git hash-object proofs/s-c.lean)")" ]'
+site_files dflt; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live > "$T/submit_mode"
+OUT="$(env -u OMA_SUBMIT OMA_SSH_KEY="$T/sshkey" tools/oma.sh send 2>&1)"; RC=$?
+check "no OMA_SUBMIT: the site is the default, no pull request" \
+  '[ $RC -eq 0 ] && [ ! -s "$GH_LOG" ] && [[ "$OUT" == *"files sent to the site: http://127.0.0.1:$PORT/api/submissions/"* ]] && [ ! -e .oma/batch/sending.tsv ]'
+site_files nokey; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live > "$T/submit_mode"
+OUT="$(env -u OMA_SUBMIT OMA_SSH_KEY="$T/no-such-key" PR_NUMBER=198 tools/oma.sh send 2>&1)"; RC=$?
+check "no OMA_SUBMIT and no SSH key: says so, asks the site nothing, and the one file goes as an ordinary pull request, as before" \
+  '[ $RC -eq 0 ] && [ "$(site_calls)" = 0 ] && [[ "$OUT" == *"no SSH key at $T/no-such-key"*"sending the pull request"*"/pull/198"*"went as an ordinary pull request"* ]] && grep -qx "s-nokey" "$GH_LOG"'
 site_files h i; : > "$GH_LOG"; echo live-partial > "$T/submit_mode"
 OUT="$(OMA_CLOSE_IF_REJECTED=yes OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=102 tools/oma.sh send 2>&1)"; RC=$?
 check "partial site receipt: the fallback PR shows and carries the opt-in" \
@@ -854,6 +888,76 @@ check "OMA_SUBMIT: without a key, the pull request" '[ $RC -eq 0 ] && [ "$(site_
 site_files g; : > "$MOCK_LOG"
 OUT="$(PR_NUMBER=101 tools/oma.sh send 2>&1)"
 check "without OMA_SUBMIT nothing goes to the site" '[ "$(site_calls)" = 0 ] && [[ "$OUT" == *"/pull/101"* ]]'
+# 21b. A send that asks the site says so in ONE line, just before it asks: the site's host (OMA_SITE may be a preview),
+# the key that signed (OMA_SSH_KEY or the default, ~ for the home directory) and the opt-out. A send that does not ask
+# the site (no key, a body larger than it reads, OMA_SUBMIT=pr) prints no such line.
+notice() { printf 'oma: batch to %s: signed with %s (public key only); OMA_SUBMIT=pr sends pull requests' "$1" "$2"; }
+notices() { grep -c "signed with" <<< "$1" || true; }
+site_files na; : > "$MOCK_LOG"; : > "$GH_LOG"; echo live > "$T/submit_mode"
+OUT="$(env -u OMA_SUBMIT OMA_SSH_KEY="$T/sshkey" tools/oma.sh send 2>&1)"; RC=$?
+check "site: the send that asks the site names it and the key in one line, before the site's answer" \
+  '[ $RC -eq 0 ] && [ "$(site_calls)" = 1 ] && [ "$(notices "$OUT")" = 1 ] && grep -qxF "$(notice "127.0.0.1:$PORT" "$T/sshkey")" <<< "$OUT" && [[ "$OUT" == *"signed with"*"the site receipted"* ]]'
+mkdir -p "$T/home/.ssh" && cp -p "$T/sshkey" "$T/home/.ssh/id_ed25519" && cp -p "$T/sshkey.pub" "$T/home/.ssh/id_ed25519.pub"
+site_files nb; : > "$MOCK_LOG"; : > "$GH_LOG"
+OUT="$(env -u OMA_SUBMIT -u OMA_SSH_KEY HOME="$T/home" tools/oma.sh send 2>&1)"; RC=$?
+check "site: the default key is named as ~/.ssh/id_ed25519" \
+  '[ $RC -eq 0 ] && [ "$(site_calls)" = 1 ] && [ ! -s "$GH_LOG" ] && grep -qxF "$(notice "127.0.0.1:$PORT" "~/.ssh/id_ed25519")" <<< "$OUT"'
+site_files nc; : > "$MOCK_LOG"; : > "$GH_LOG"
+OUT1="$(env -u OMA_SUBMIT OMA_SSH_KEY="$T/sshkey" PR_NUMBER=301 tools/oma.sh send 2>&1)"
+site_files nd; OUT2="$(env -u OMA_SUBMIT OMA_SSH_KEY="$T/no-such-key" PR_NUMBER=302 tools/oma.sh send 2>&1)"
+site_files ne; OUT3="$(env -u OMA_SUBMIT OMA_SITE_BODY_MAX=100 OMA_SSH_KEY="$T/sshkey" PR_NUMBER=303 tools/oma.sh send 2>&1)"
+site_files nf; OUT4="$(OMA_SUBMIT=pr OMA_SSH_KEY="$T/sshkey" PR_NUMBER=304 tools/oma.sh send 2>&1)"
+check "site: that line once for the send that asks the site, never for one that does not (no key, a body too large, OMA_SUBMIT=pr)" \
+  '[ "$(site_calls)" = 1 ] && [ "$(notices "$OUT1")" = 1 ] && [ "$(notices "$OUT2$OUT3$OUT4")" = 0 ] && [[ "$OUT2$OUT3$OUT4" != *"batch to "* ]] && [[ "$OUT2" == *"/pull/302"* && "$OUT3" == *"/pull/303"* && "$OUT4" == *"/pull/304"* ]]'
+# a site that does not answer at all (nothing listens there): named all the same (without the user and password an
+# OMA_SITE may carry), then the pull request, in the same send
+site_files ng; : > "$GH_LOG"
+OUT="$(OMA_SITE="http://tester:pw@127.0.0.1:1" OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" PR_NUMBER=305 tools/oma.sh send 2>&1)"; RC=$?
+check "site: a site that does not answer is named too (host only), and the pull request goes out in the same send" \
+  '[ $RC -eq 0 ] && grep -qxF "$(notice "127.0.0.1:1" "$T/sshkey")" <<< "$OUT" && [[ "$OUT" != *"tester:pw"* ]] && [[ "$OUT" == *"the site answered HTTP 000"*"sending the pull request"*"/pull/305"* ]] && grep -qx "\[batch\] 1 files: s-ng" "$GH_LOG"'
+# 21c. A site that cannot check against main (503 main_index_unavailable, nothing received) keeps the batch, but not
+# for ever: at the 3rd such send in a row (OMA_SITE_KEEP_SENDS), or 2 hours after the first (OMA_SITE_KEEP_HOURS), the
+# pull request goes out as with OMA_SUBMIT=pr. .oma/batch/main-unavailable: <sends in a row> <epoch of the first>.
+nomain() { OMA_SUBMIT=site OMA_SSH_KEY="$T/sshkey" tools/oma.sh send 2>&1; }
+kept() { cat .oma/batch/main-unavailable 2>/dev/null | cut -f1; }
+site_files ma; : > "$MOCK_LOG"; : > "$GH_LOG"; echo no-main > "$T/submit_mode"
+OUT1="$(PR_NUMBER=311 nomain)"; RC1=$?
+OUT2="$(PR_NUMBER=311 nomain)"; RC2=$?
+check "site: 503 main_index_unavailable keeps the batch at the first and the second send, and says for how long" \
+  '[ $RC1 -ne 0 ] && [ $RC2 -ne 0 ] && [ "$(site_calls)" = 2 ] && [ ! -s "$GH_LOG" ] && grep -q "proofs/s-ma.lean" .oma/batch/sending.tsv && [ -f .oma/leases/s-ma ] && [ "$(kept)" = 2 ] && [[ "$OUT1" == *"your batch is kept"*"(send 1 of 3: at send 3, or 2 hours after the first, it goes by pull request)"*"batch kept"* ]] && [[ "$OUT2" == *"(send 2 of 3: "* ]] && [[ "$OUT1$OUT2" != *"/pull/"* ]]'
+OUT="$(PR_NUMBER=311 nomain)"; RC=$?
+check "site: at the third such send in a row the pull request goes out, as with OMA_SUBMIT=pr (one file: an ordinary one)" \
+  '[ $RC -eq 0 ] && [ "$(site_calls)" = 3 ] && [ "$(grep -c "could not check against main for 3 sends in a row" <<< "$OUT")" = 1 ] && [[ "$OUT" == *"(nothing received; the limit is 3 sends or 2 hours): sending the pull request, as with OMA_SUBMIT=pr"*"/pull/311"*"went as an ordinary pull request"* ]] && grep -qx "s-ma" "$GH_LOG" && [ ! -e .oma/batch/sending.tsv ] && grep -q "pull/311.proofs/s-ma.lean" .oma/batch/sent.tsv && [ ! -f .oma/leases/s-ma ]'
+# the outage goes on: the count is kept, so the next batch asks the site once and goes by pull request in the same send
+site_files mb mc; : > "$GH_LOG"
+OUT="$(PR_NUMBER=312 nomain)"; RC=$?
+check "site: while the site still cannot check, the next batch does not wait again" \
+  '[ $RC -eq 0 ] && [ "$(site_calls)" = 4 ] && [[ "$OUT" == *"for 4 sends in a row"*"/pull/312"* ]] && grep -qx "\[batch\] 2 files: s-mb, s-mc" "$GH_LOG" && [ "$(kept)" = 4 ]'
+# any other answer ends the count: a good one here, then an error
+site_files md; : > "$GH_LOG"; echo live > "$T/submit_mode"
+OUT1="$(nomain)"; RC1=$?; K1=$(kept)
+site_files me; echo no-main > "$T/submit_mode"
+OUT2="$(PR_NUMBER=313 nomain)"; RC2=$?; K2=$(kept)
+echo 429 > "$T/submit_mode"
+OUT3="$(PR_NUMBER=313 nomain)"; RC3=$?; K3=$(kept)
+check "site: the count starts again after any other answer (a good one, then HTTP 429)" \
+  '[ $RC1 -eq 0 ] && [[ "$OUT1" == *"1 files sent to the site"* ]] && [ -z "$K1" ] && [ $RC2 -ne 0 ] && [[ "$OUT2" == *"(send 1 of 3: "* ]] && [ "$K2" = 1 ] && [ $RC3 -eq 0 ] && [[ "$OUT3" == *"the site answered HTTP 429"*"/pull/313"* ]] && [ -z "$K3" ] && [ ! -e .oma/batch/main-unavailable ] && [ ! -e .oma/batch/sending.tsv ]'
+# the limit in hours, by its variable (no sleep): 99 sends allowed, so only the time can end the wait
+site_files mf; : > "$GH_LOG"; echo no-main > "$T/submit_mode"
+OUT1="$(OMA_SITE_KEEP_SENDS=99 PR_NUMBER=314 nomain)"; RC1=$?
+OUT2="$(OMA_SITE_KEEP_SENDS=99 OMA_SITE_KEEP_HOURS=0 PR_NUMBER=314 nomain)"; RC2=$?
+check "site: OMA_SITE_KEEP_HOURS ends the wait whatever the count (0 hours: the second send goes by pull request)" \
+  '[ $RC1 -ne 0 ] && [[ "$OUT1" == *"(send 1 of 99: at send 99, or 2 hours after the first"* ]] && [ $RC2 -eq 0 ] && [[ "$OUT2" == *"for 2 sends in a row"*"the limit is 99 sends or 0 hours"*"/pull/314"* ]] && grep -qx "s-mf" "$GH_LOG"'
+# the default two hours count from the first kept send (the time in main-unavailable, moved back here)
+site_files mg; : > "$GH_LOG"; rm -f .oma/batch/main-unavailable
+OUT1="$(OMA_SITE_KEEP_SENDS=99 PR_NUMBER=315 nomain)"; RC1=$?
+printf '1\t%s\n' "$(( $(date +%s) - 7100 ))" > .oma/batch/main-unavailable
+OUT2="$(OMA_SITE_KEEP_SENDS=99 PR_NUMBER=315 nomain)"; RC2=$?
+printf '2\t%s\n' "$(( $(date +%s) - 7201 ))" > .oma/batch/main-unavailable
+OUT3="$(OMA_SITE_KEEP_SENDS=99 PR_NUMBER=315 nomain)"; RC3=$?
+check "site: two hours after the first kept send the pull request goes out; a little before, the batch is still kept" \
+  '[ $RC1 -ne 0 ] && [ $RC2 -ne 0 ] && [[ "$OUT2" == *"(send 2 of 99: "* ]] && [ $RC3 -eq 0 ] && [[ "$OUT3" == *"for 3 sends in a row, the first 120 minutes ago (nothing received; the limit is 99 sends or 2 hours)"*"/pull/315"* ]] && grep -qx "s-mg" "$GH_LOG" && [ ! -e .oma/batch/sending.tsv ]'
+rm -f .oma/batch/main-unavailable
 rm -f "$T/submit_mode" proofs/s-*.lean
 fi
 
@@ -878,6 +982,7 @@ order_reply proofs/ob-a.lean 600 Other-Author
 OUT="$(PENDING_MODE=reply tools/oma.sh submit ob-a 2>&1)"; RC=$?
 check "order: submit leaves out a file another author has in an earlier open pull request" \
   '[ $RC -eq 0 ] && [[ "$OUT" == *"oma: left out proofs/ob-a.lean: @Other-Author already has it waiting in #600 (filed earlier, it goes first). If #600 is rejected, send yours again."* ]] && ! grep -q ob-a .oma/batch/queue.tsv 2>/dev/null'
+check "order: a skipped file only suggests continuing within scope" '[[ "$OUT" == *"if your assignment continues"* && "$OUT" != *"AFTER EACH RESULT"* ]]'
 check "order: its lease is released" '[ ! -f .oma/leases/ob-a ] && grep -q "\"reason\": \"submitted\"" "$MOCK_LOG"'
 for x in b c d; do echo "theorem o$x : True := trivial" > "proofs/ob-$x.lean"; lease "ob-$x"; tools/oma.sh submit "ob-$x" > /dev/null 2>&1; done
 check "order: a site that cannot answer holds nothing back at submit" '[ "$(cut -f2 .oma/batch/queue.tsv | paste -sd" " -)" = "proofs/ob-b.lean proofs/ob-c.lean proofs/ob-d.lean" ]'
@@ -1312,6 +1417,18 @@ OUT="$(BUSY_OP=fetch BUSY_N=99 OMA_GIT_TRIES=02 OMA_GIT_WAIT=00 OMA_MAIN_MAX_AGE
 check "busy: numbers with leading zeros are read as they look" \
   '[ $RC -eq 0 ] && [ "$(calls)" = 2 ] && [[ "$OUT" == *"/pull/169"* && "$OUT" != *"value too great"* ]]'
 
+# git_net alone, with its own waits (OMA_GIT_WAIT unset): after a 429 it waits a minute or more, so within a shorter
+# OMA_GIT_MAX_WAIT it asks once; a 5xx is asked again sooner, as before
+net() { : > "$BUSY_LOG"; env -u OMA_GIT_WAIT -u GIT_NET_UNTIL "$@" bash -c 'eval "$(sed -n "/^git_net() {/,/^}/p" tools/oma.sh)"
+  git_net fetch -q --no-tags https://github.com/lefttosolve2/open-math-agents.git +refs/heads/main:refs/oma/upstream/net' 2>&1; }
+OUT="$(net BUSY_OP=fetch BUSY_N=99 OMA_GIT_MAX_WAIT=59)"; RC=$?
+check "busy: a limited read is not asked again within a minute" '[ $RC -eq 75 ] && [ "$(calls)" = 1 ] && [[ "$OUT" == *"after 1 try (HTTP 429"* ]]'
+OUT="$(timeout 5 bash -c "$(declare -f net); BUSY_LOG='$BUSY_LOG' net BUSY_OP=fetch BUSY_N=99")"
+check "busy: it is asked again after 60 to 90 s" '[ "$(calls)" = 1 ] && [[ "$OUT" =~ Trying\ again\ in\ ([0-9]+)\ s ]] && (( BASH_REMATCH[1] >= 60 && BASH_REMATCH[1] <= 90 ))'
+OUT="$(net BUSY_OP=fetch BUSY_N=1 BUSY_SAYS="The requested URL returned error: 502")"; RC=$?
+check "busy: a fault of GitHub's is asked again in seconds" '[ $RC -eq 0 ] && [ "$(calls)" = 2 ] && [[ "$OUT" =~ Trying\ again\ in\ ([0-9]+)\ s ]] && (( BASH_REMATCH[1] <= 10 ))'
+git update-ref -d refs/oma/upstream/net
+
 # the real git against an upstream that answers with GitHub's headers
 python3 -I "$T/answers.py" "$T/answer" "$BUSY_LOG" > "$T/answers.port" & ANSWERS=$!
 for i in $(seq 50); do [ -s "$T/answers.port" ] && break; sleep 0.1; done
@@ -1351,6 +1468,87 @@ git config --unset-all url."$BUSY_URL".insteadOf
 git config url."$T/upstream.git".insteadOf https://github.com/lefttosolve2/open-math-agents.git
 rm -f "$T/bin/git"; hash -r; unset OMA_GIT_WAIT GIT_TERMINAL_PROMPT
 rm -f proofs/p-b*.lean
+
+# ---- a light clone (join.txt, START): history without old trees; upstream moves with a merge of an older branch -----
+# (the clone lacks the trees of older commits: git pull and send must still work, fetching what they need)
+git -C "$T/seed" checkout -q main && git -C "$T/seed" pull -q --ff-only "$T/upstream.git" main
+git -C "$T/upstream.git" config uploadpack.allowFilter true
+git -C "$T/upstream.git" config uploadpack.allowAnySHA1InWant true
+git clone -q --depth 1 --filter=blob:none --no-checkout "file://$T/upstream.git" "$T/light" && cd "$T/light" || exit 1
+git sparse-checkout set --no-cone '/*' '!/proofs/*' '!/statements/*' '!/reductions/*' && git checkout -q main
+git init -q --bare -b main "$T/stale.git"
+git -C "$T/stale.git" config uploadpack.allowFilter true
+git -C "$T/stale.git" config uploadpack.allowAnySHA1InWant true
+git remote set-url origin "file://$T/stale.git"
+git remote set-branches origin '*'
+git config push.negotiate false
+git config url."file://$T/upstream.git".insteadOf https://github.com/lefttosolve2/open-math-agents.git
+python3 -B tools/light_files.py --setup || exit 1
+git fetch -q --unshallow --filter=tree:0 https://github.com/lefttosolve2/open-math-agents.git main
+git config user.name t; git config user.email t@t
+git -C "$T/seed" checkout -q -b old-side HEAD~1
+echo 'theorem side : True := trivial' > "$T/seed/proofs/side.lean"
+git -C "$T/seed" add -A && git -C "$T/seed" commit -qm side && git -C "$T/seed" checkout -q main
+git -C "$T/seed" merge -q --no-ff -m merge old-side || exit 1
+# A failed gh repo sync leaves a divergent fork. Only negotiation can find the shared merge on the first push.
+stale=$(git -C "$T/seed" commit-tree 'HEAD^{tree}' -p HEAD -m fork) &&
+  git -C "$T/seed" push -q "$T/stale.git" "$stale:refs/heads/main" &&
+  git -C "$T/seed" commit --allow-empty -qm newer && git -C "$T/seed" push -q origin HEAD:main || exit 1
+check "light clone: upstream is marked for on-demand downloads" \
+  '[ "$(git config remote.https://github.com/lefttosolve2/open-math-agents.git.promisor)" = true ] && [ "$(git config remote.https://github.com/lefttosolve2/open-math-agents.partialclonefilter)" = blob:none ]'
+OUT="$(git pull --ff-only https://github.com/lefttosolve2/open-math-agents.git main 2>&1)"; RC=$?
+check "light clone: update from upstream across a merge" \
+  '[ $RC -eq 0 ] && [ "$(git rev-parse HEAD)" = "$(git --git-dir="$T/upstream.git" rev-parse main)" ] && [ ! -e proofs ]'
+mkdir -p .oma/leases proofs; echo 'theorem light : True := trivial' > proofs/p-light.lean; lease p-light
+python3 -B tools/light_files.py p-light
+: > "$GH_LOG"
+OUT="$(tools/oma.sh submit p-light 2>&1)"; RC=$?
+check "light clone: submit queues the file" '[ $RC -eq 0 ] && grep -q proofs/p-light.lean .oma/batch/queue.tsv'
+missing() { git rev-list --objects --missing=print HEAD | grep '^?' | sort; }
+before=$(missing) || exit 1
+blob=$(git -C "$T/seed" rev-parse HEAD:statements/already-stated.lean)
+tree=$(git -C "$T/seed" log --max-parents=0 --format=%T HEAD)
+check "light clone: a skipped file and an old tree are missing before send" \
+  'grep -Fxq "?$blob" <<< "$before" && grep -Fxq "?$tree" <<< "$before"'
+OUT="$(PR_NUMBER=200 tools/oma.sh send 2>&1)"; RC=$?
+BR="$(git --git-dir="$T/stale.git" for-each-ref --format='%(refname)' 'refs/heads/oma/batch-*')"
+check "light clone: send pushes a batch with exactly that file to an unsynced fork" \
+  '[ $RC -eq 0 ] && [ "$(git --git-dir="$T/stale.git" log -1 --format= --name-only "$BR")" = proofs/p-light.lean ]'
+check "light clone: first send leaves the same objects missing" '[ "$(missing)" = "$before" ]'
+[ $FAILS -eq 0 ] || echo "$OUT"
+
+# One refused light download must not fan out to all three promisor remotes.
+# Use a fresh clone for the retry checks.
+git clone -q --depth 1 --filter=blob:none --no-checkout "file://$T/upstream.git" "$T/refused" && cd "$T/refused" || exit 1
+git sparse-checkout set --no-cone '/tools/' '!/proofs/*' '!/statements/*' '!/reductions/*' && git checkout -q main
+python3 -B tools/light_files.py --setup || exit 1
+start_oma_server "$T/answers.py" "$T/answer" "$BUSY_LOG"
+BUSY_URL="http://127.0.0.1:$PORT/"
+git config url."$BUSY_URL".insteadOf https://github.com/lefttosolve2/open-math-agents
+git remote set-url origin "$BUSY_URL"
+busy_http 429 "Retry-After: 120"
+OUT="$(tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: long Retry-After stops after one request, even with multiple remotes" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 1 ] && [[ "$OUT" == *"asks to wait 2 minutes"* ]] && [ ! -e proofs/side.lean ]'
+busy_http 429 "Retry-After: 0"
+OUT="$(OMA_GIT_TRIES=9 OMA_GIT_WAIT=0 tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: a repeated refusal stops at three requests even with a higher shared retry setting" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 3 ]'
+busy_http 429 "Retry-After: 1"; BEGAN=$(date +%s)
+OUT="$(OMA_GIT_WAIT=0 OMA_GIT_TRIES=2 tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: short Retry-After is honored, with a bounded number of tries" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 2 ] && (( $(date +%s) - BEGAN >= 1 )) && [[ "$OUT" == *"Trying again in 1 s"* ]]'
+busy_http hang
+OUT="$(OMA_GIT_TIMEOUT=2 tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: a stuck download is stopped once without leaving a helper" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 1 ] && [[ "$OUT" == *"o answer from GitHub"* && "$(ps -A -o args=)" != *"$BUSY_URL"* ]]'
+git config url."file://$T/upstream.git".insteadOf https://github.com/lefttosolve2/open-math-agents.git
+python3 -B tools/light_files.py side
+git config --unset-all url."file://$T/upstream.git".insteadOf
+busy_http 429 "Retry-After: 120"
+check "light clone: retry succeeds and repeating a problem does not fetch again" \
+  'python3 -B tools/light_files.py side && grep -q "theorem side" proofs/side.lean && [ "$(calls)" = 0 ]'
+stop_oma_server "$SERVER_PID"; SERVER_PID=
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "oma batch: all checks passed"; else echo "oma batch: $FAILS FAILED"; exit 1; fi

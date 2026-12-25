@@ -29,7 +29,8 @@ case "$*" in
   "api repos/example/test/git/commits/m0") echo '{"tree": {"sha": "t1"}}' ;;
   "api repos/example/test/git/trees/t1") cat "$LISTS/maptree" ;;
   "api repos/example/test/pulls/"[1-6]) [ -s "$LISTS/pull.${2##*/}" ] || { echo "HTTP 502" >&2; exit 1; }; cat "$LISTS/pull.${2##*/}" ;;
-  "api repos/example/test/pulls/"[1-6]"/files?"*) f=${2%/files*}; cat "$LISTS/files.${f##*/}" ;;
+  "api repos/example/test/pulls/"[1-6]"/files?per_page=100&page="[1-3])
+    f=${2%/files*}; cat "$LISTS/files.${f##*/}.${2##*=}" ;;
   "api repos/example/test/git/blobs/"*) set -- $2; cat "$LISTS/${1##*/}" ;;
   "api -X PUT repos/example/test/pulls/7/merge"*) echo '{"merged": true, "sha": "0000000000000000000000000000000000000001"}' ;;
   *) exit 1 ;;
@@ -72,7 +73,7 @@ class OneFileBatchTest(unittest.TestCase):
 
     def run_verdict(self, title, files=None, switch="proofs", verdict="accepted", mode="batch", pr=None, later=None,
                     main=None, after=None, env=None, rest=None, gm=("", ""), flagged=(), verdict_extra=None,
-                    head_repo={"full_name": "alice/test"}, batches=(), age=600, site=None, lists=None, receipts=None, code=200, whole=None):
+                    head_repo={"full_name": "alice/test"}, batches=(), age=600, site=None, lists=None, receipts=None, code=200, whole=None, given=False):
         """batches: (number, author, file) of the shared list, age seconds old; site: /api/pending's answer; files: the head's; main: files on main before it; after: (files, message) landed on main since, by the batch job."""
         files = files or {"proofs/mo-9.lean": "proof\n"}
         self.n += 1
@@ -82,10 +83,10 @@ class OneFileBatchTest(unittest.TestCase):
             d.mkdir(parents=True)
         self.slot, self.calls = slot, root / "calls"
         self.git("init", "-q", "-b", "main")
-        self.git("config", "user.email", "t@example.com")
-        self.git("config", "user.name", "t")
-        self.git("config", "uploadpack.allowFilter", "true")
-        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        # Set the four local options together for each fresh origin.
+        with (self.source / ".git/config").open("a") as config:
+            config.write("[user]\nemail = t@example.com\nname = t\n")
+            config.write("[uploadpack]\nallowFilter = true\nallowAnySHA1InWant = true\n")
         base = self.commit({"README": "main\n", "statements/mo-9.lean": "s\n", "reductions/.keep": "", "data/.keep": "",
                             "content/open_review.json": json.dumps({"flagged": {i: "vacuous" for i in flagged}}),
                             "content/community_review.json": "{}", **(main or {})}, "main")
@@ -106,6 +107,10 @@ class OneFileBatchTest(unittest.TestCase):
                            'import json\nprint(json.dumps({"ok": True, "errors": [], "polarity": "proof", "type": "proof", "kind": "open"}))\n'}.items():
             (b / path).parent.mkdir(exist_ok=True)
             (b / path).write_text(text)
+        self.done = root / "done"
+        self.done.mkdir()
+        if given:   # (an accept given again from .github/merger-batch-again.tsv)
+            (self.done / f"again.7.{head}.1798000001").touch()
         top = root / "base/.github"   # the dispatcher's checkout of main: where the switch is read
         top.mkdir(parents=True)
         if switch is not None:
@@ -191,6 +196,59 @@ class OneFileBatchTest(unittest.TestCase):
             self.run_verdict("[batch] 1 file", batches=batches)
             self.assertEqual((self.rc, len(self.merges), len(self.credits)), (0, 1, 1), self.out)
 
+    def later(self):
+        """The marks that say when an accept of the list was set aside for something that can pass."""
+        return [int(p.name.rsplit(".", 1)[1]) for p in self.done.glob(f"later.7.{self.head}.*")]
+
+    def test_what_can_pass_is_kept_for_later(self):
+        mine, now = "proofs/mo-9.lean", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for how in (dict(batches=[(5, "bob", mine)]), dict(site={"asOf": now, "earliest": {mine: {"pr": 6, "by": "bob", "since": now}}}),
+                    dict(switch=None), dict(switch="off"), dict(switch="reductions")):
+            with self.subTest(how=how):
+                self.run_verdict("[batch] 1 file", given=True, **how)
+                self.assert_left()
+                (at,) = self.later()
+                self.assertLess(abs(at - time.time()), 60)
+                # any other pull request: left for the batch job as before, no mark
+                self.run_verdict("[batch] 1 file", **how)
+                self.assert_left()
+                self.assertEqual(self.later(), [])
+
+    def test_what_cannot_pass_is_not_kept(self):
+        for how in (dict(files={"proofs/mo-9.lean": "p\n", "proofs/mo-8.lean": "p\n"}), dict(files={"tools/x.sh": "x\n"}),
+                    dict(head_repo={"full_name": "example/test"})):
+            with self.subTest(how=how):
+                self.run_verdict("[batch] 1 file", given=True, **how)
+                self.assert_left()
+                self.assertEqual(self.later(), [])
+        self.run_verdict("[batch] 1 file", given=True)
+        self.assertEqual((self.rc, len(self.merges), len(self.credits), self.later()), (0, 1, 1, []), self.out)
+
+    def test_not_kept_is_not_answered(self):
+        """The mark cannot be written: the review fails and comes back, it is never answered without one."""
+        real, fake = os.environ["PATH"], self.root / "touch"
+        fake.mkdir()
+        (fake / "touch").write_text('#!/bin/sh\ncase "$*" in */done/later.*) exit 1 ;; esac\nexec /usr/bin/touch "$@"\n')
+        (fake / "touch").chmod(0o755)
+        os.environ["PATH"] = f"{fake}:{real}"
+        try:
+            self.run_verdict("[batch] 1 file", given=True, batches=[(5, "bob", "proofs/mo-9.lean")])
+        finally:
+            os.environ["PATH"] = real
+        self.assertEqual((self.rc, self.merges), (1, []), self.out)
+        self.assertIn("file list read through the REST API", self.out)
+
+    def test_proved_meanwhile_waits(self):
+        said = "proved meanwhile: proofs/mo-9.lean is on main"
+        self.run_verdict("mo-9", mode="", gm=(3, said))
+        self.assertEqual((self.rc, self.credits), (1, []), self.out)
+        self.assertIn("file list read through the REST API", self.out)
+        # another request's line in the leader's log, or any other deferral: as before
+        for other in ("group: 1.7.9 sent back, " + said, "durable group publication not confirmed"):
+            self.run_verdict("mo-9", mode="", gm=(3, other))
+            self.assertEqual(self.rc, 1, self.out)
+            self.assertNotIn("already-proved check before the push", self.out)
+
     def test_older_single_pull_request_goes_first(self):
         mine, now = "proofs/mo-9.lean", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.run_verdict("[batch] 1 file", site={"asOf": now, "earliest": {mine: {"pr": 6, "by": "bob", "since": now}}})
@@ -218,18 +276,30 @@ class OneFileBatchTest(unittest.TestCase):
 
     def test_a_batch_the_map_did_not_read(self):
         mine, rows = "proofs/mo-9.lean", [(6, "zoe", "proofs/mo-8.lean"), (5, "bob", "proofs/mo-7.lean")]
-        run = lambda **rest: self.run_verdict("[batch] 1 file", batches=rows, whole={"missing": [5], "rest": rest})
-        # read by REST once for all slots
-        run(**{"pull.5": '{"changed_files": 2}', "files.5": json.dumps([{"filename": "proofs/mo-7.lean"}, {"filename": mine}])})
-        self.assert_left("filing order: the older batch #5 of another author has this file")
-        run(**{"pull.5": '{"changed_files": 1}', "files.5": json.dumps([{"filename": "proofs/mo-7.lean"}])})
-        self.assertEqual((self.rc, len(self.merges)), (0, 1), self.out)
-        run(**{"pull.5": '{"changed_files": 900}'})
+        other = [f"proofs/other-{i}.lean" for i in range(300)]
+
+        def run(count, names=None, pages=None):
+            rest = {} if count is None else {"pull.5": json.dumps({"changed_files": count})}
+            if names is not None:
+                for i in range(0, max(1, len(names)), 100):
+                    rest[f"files.5.{1 + i // 100}"] = json.dumps([{"filename": name} for name in names[i:i + 100]])
+            self.run_verdict("[batch] 1 file", batches=rows, whole={"missing": [5], "rest": rest})
+            if pages is not None:
+                url = "api repos/example/test/pulls/5/files"
+                self.assertEqual([line for line in self.gh.splitlines() if line.startswith(url)],
+                                 [f"{url}?per_page=100&page={p}" for p in range(1, pages + 1)])
+
+        for n in (2, 101, 201):
+            run(n, other[:n - 1] + [mine], 1 + (n - 1) // 100)
+            self.assert_left("filing order: the older batch #5 of another author has this file")
+        for n in (1, 300):
+            run(n, other[:n], 1 if n == 1 else 3)
+            self.assertEqual((self.rc, len(self.merges), len(self.credits)), (0, 1, 1), self.out)
+        run(301, pages=0)
         self.assert_left("filing order: the files of the older batch #5 are not known")
-        # a read that fails, or an answer that is not whole: never "it does not have the file"
-        for rest in ({}, {"pull.5": '{"changed_files": 2}', "files.5": json.dumps([{"filename": "proofs/mo-7.lean"}])},
-                     {"pull.5": '{"changed_files": 1}', "files.5": "[]"}, {"pull.5": '{"changed_files": 1}'}):
-            run(**rest)
+        # A failed, short or overlapping read must come back for another try.
+        for count, names in ((None, None), (1, None), (1, []), (2, other[:1]), (101, other[:100] + [other[0]])):
+            run(count, names)
             self.assert_retried("the older batch #5 could not be read")
 
     def test_many_batches_not_read(self):
@@ -423,6 +493,14 @@ class OneFileBatchTest(unittest.TestCase):
         self.run_verdict("[batch] mo-9", flagged=("mo-9",))
         self.assertEqual((self.merges, self.credits, self.rc, (self.slot / "order_hold.flag").exists()), plain, self.out)
         self.assertEqual(plain, ([], [], 0, True), self.out)
+
+    def test_shorter_than_mains_copy(self):
+        # (filed before main's copy, GitHub's list says "added": tests/test_added_replace.py)
+        for old, mode in ("theorem t : True := by\n  exact " + "a" * 5000 + "\n", ["mode=replace"]), ("q\n", []):   # (not shorter: refused as before)
+            self.run_verdict("[batch] mo-9", main={"proofs/mo-9.lean": old,
+                                                  "tools/prooflen.py": (REPO / "tools/prooflen.py").read_text()},
+                             rest=lambda h: [{"filename": "proofs/mo-9.lean", "status": "added", "contents_url": f"https://api/x?ref={h}"}])
+            self.assertEqual([m.split("|")[2] for m in self.merges], mode, self.out)
 
     def test_already_on_main(self):
         gm = (2, "already on main (proofs/mo-9.lean)")

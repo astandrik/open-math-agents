@@ -140,6 +140,21 @@ got && [[ $(ref refs/batch/main) == "$now" ]] || fail "4: main went back"
 new() { git -C "$T/seed" checkout -qb eight "$now~1"; say statements/eight.lean "statement 8"; commit "[batch] eight"; publish refs/pull/8/head; h8=$(git -C "$T/seed" rev-parse HEAD); git -C "$T/seed" checkout -q main; }
 setup; new; refuse; take 8 "$h8"; [[ $rc != 0 && -z $(ref refs/batch/head) && -z $(ref "$h8^{commit}") ]] || fail "4: a newer main: taken (rc $rc)"
 setup; new; git -C "$WS" fetch -q origin refs/pull/8/head; refuse; take 8 "$h8"; [[ $rc != 0 && -z $(ref refs/batch/head) ]] || fail "4: a newer main, the head here: taken (rc $rc)"
+# BATCH_READ_LOCAL=1: a head already here (as the open-batch map leaves it) is not asked for again, only main; it is taken
+# as when Git reads both (proved: the pull request's ref is gone from GitHub, and it is still taken). Its head not here:
+# both read, negotiated from main (also with LANES_REST=0). Refused: nothing taken, no ref set, as above. Off: as before
+setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/open/7"; O update-ref -d refs/pull/7/head; BATCH_READ_LOCAL=1 take
+got && grep -q 'its head was here: main alone read' "$T/err" || fail "4b: head here: not taken from main alone (rc $rc): $(cat "$T/err")"
+setup; BATCH_READ_LOCAL=1 take; got && ! grep -q 'its head was here' "$T/err" || fail "4b: head not here: not taken (rc $rc): $(cat "$T/err")"
+setup; BATCH_READ_LOCAL=1 LANES_REST=0 take; got || fail "4b: head not here, LANES_REST=0: not taken (rc $rc): $(cat "$T/err")"
+setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/open/7"; O update-ref -d refs/pull/7/head; BATCH_READ_LOCAL=1 LANES_REST=0 take
+got || fail "4b: head here, LANES_REST=0: not taken (rc $rc): $(cat "$T/err")"
+setup; new; git -C "$WS" fetch -q origin refs/pull/8/head; refuse; BATCH_READ_LOCAL=1 take 8 "$h8"; [[ $rc != 0 && -z $(ref refs/batch/head) ]] || fail "4b: a newer main, the head here: taken (rc $rc)"
+! grep -q 'its head was here' "$T/err" || fail "4b: said read when nothing was"
+setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/open/7"; O update-ref -d refs/pull/7/head; take; [[ $rc != 0 ]] || fail "4b: off: taken without the pull request's ref"
+# its commit here but not as the map's ref of this pull request (another ref, an older read): both read as before
+setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/other"; BATCH_READ_LOCAL=1 take; got && ! grep -q 'its head was here' "$T/err" || fail "4b: head here under another ref: taken from main alone"
+setup; git -C "$WS" fetch -q origin "+refs/pull/7/head:refs/batch/open/7"; git -C "$WS" update-ref refs/batch/open/7 "$base"; BATCH_READ_LOCAL=1 take; got && ! grep -q 'its head was here' "$T/err" || fail "4b: the map's ref at an older head: taken from main alone"
 
 # 5. Long ways: commits over several pages, more files than one comparison lists, a list with no patches.
 setup; refuse; export STUB_COMMITS=1; take; got || fail "5: pages: $(cat "$T/err")"
@@ -248,4 +263,20 @@ batch; [[ $rc != 0 && ! -s $T/log && ! -e $T/closed && ! -e $T/comment.json && $
 # removed, and Git answers: on again at its next refusal, though the last main read over REST had the file
 git -C "$T/seed" rm -q .github/lanes-rest-off; commit on; publish main; git -C "$WS" config remote.origin.url "file://$T/o"; rm -f -- "$WS/.git/oma-lane/git-refused"; now=$(O rev-parse main); take; got || fail "10: Git again: $(cat "$T/err")"
 say statements/on.lean on; commit more; publish main; now=$(O rev-parse main); refuse; take; got && [[ -s $T/log ]] || fail "10: still off once the file is gone: $(cat "$T/err")"
+# 11. The file on main counts wherever this clone has main: no refs/batch/main yet (a job's first read, a run for one batch),
+# an older one than origin/main, the job's own checkout with an older clone from the cache. No main at all: off.
+quiet() { [[ $rc != 0 && -z $LANE_START && ! -s $T/log ]] || fail "$1: the API was asked: $(cat "$T/log")"; }
+offmain() { setup; say .github/lanes-rest-off off; commit off; publish main; now=$(O rev-parse main); }
+offmain; git -C "$WS" fetch -q origin main:refs/remotes/origin/main; git -C "$WS" update-ref -d refs/batch/main; refuse; take; quiet "11: only origin/main"
+offmain; git -C "$WS" fetch -q origin main:refs/remotes/origin/main; refuse; take; quiet "11: an older refs/batch/main"
+offmain; git -C "$WS" update-ref -d refs/batch/main; refuse
+take; [[ $rc != 0 && -z $LANE_START ]] || fail "11: taken over REST with the file on main now, no refs/batch/main"
+: > "$T/log"; take; quiet "11: no refs/batch/main, after a read over REST"
+setup; git -C "$WS" update-ref -d refs/batch/main; refuse; take; got && [[ -s $T/log ]] || fail "11: off though the file is nowhere: $(cat "$T/err")"
+setup; git -C "$WS" update-ref -d refs/batch/main; git -C "$WS" update-ref -d refs/remotes/origin/main; refuse; take; quiet "11: no main here"
+setup; mkdir -p "$WS/.git/refs/remotes/origin"; printf '%040d\n' 7 > "$WS/.git/refs/remotes/origin/main"; refuse; take; quiet "11: a main whose commit is not here"
+offmain; git -C "$WS" fetch -q origin main:refs/batch/main; git -C "$WS" update-ref refs/heads/first "$base"; git -C "$WS" update-ref refs/remotes/origin/main "$base"
+if BATCH_MAIN_REF=refs/heads/first lane_rest_on; then fail "11: only refs/batch/main has the file, another main ref is asked for"; fi
+setup; echo off > "$T/root/.github/lanes-rest-off"; refuse; take; quiet "11: the job's own checkout"
+first; : > "$T/log"; step; rm -f -- "$T/root/.github/lanes-rest-off"; [[ $rc != 0 && ! -s $T/log ]] || fail "11: the first work tree over REST, an older clone, the file in the job's checkout"
 (( ! bad )) && echo "test_lane_rest: ok"; exit "$bad"

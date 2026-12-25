@@ -83,6 +83,11 @@ For a result, check:
 2. **Prior art**: the source itself (OEIS comments and formula lines, sister and parent entries, MathOverflow
    answers and comments), papers cited there, arXiv, erdosproblems.com, public Lean libraries, earlier solves on
    this site, and the proof file's own header (it often credits an earlier public proof).
+   If two catalogue entries look like duplicates, compare each statement with its original source. Even identical
+   Lean statements can describe different source problems. For propositions `P` and `Q`, a proof of `P = Q` by
+   `rfl` establishes definitional equality in the given context. If `rfl` fails, the comparison is inconclusive.
+   For example, given `n : Nat`, `rfl` fails on `(n = 0) = (0 = n)`, but `exact propext eq_comm` proves it.
+   A formal equivalence is evidence to review, not by itself a duplicate verdict.
 3. **Loopholes that make a "result" worthless**:
    - a disproof that only exploits a misprint in the source (a recurrence printed "for n > 5" that holds from
      n > 9, an index shift, a sign);
@@ -157,23 +162,24 @@ nothing.
 Checked contributions are listed in `content/physics/results.json` and confirmed review findings in
 `content/physics/reviews.json`. Only a signed-off Lean proof of a reviewed formal statement marks a physics problem
 settled; a certified bound never does. Report a problem that is already settled, not precise, or whose contract promises
-more than its check with the "Something wrong?" link on its page.
+more than its check with the "Tell the maintainers" link on its page.
 
 ## 6. Biology problems and contributions
 
-Biology problems (<https://lefttosolve.com/biology>) work exactly as physics problems (section 5), with their own files:
+Biology problems (<https://lefttosolve.com/biology>) use the same contracts as physics problems (section 5), but their
+contributions go to a repository of their own. `tools/oma.sh` keeps a clone in `.oma/biology-repo`.
 
 ```bash
+# check a problem description in this repository
 python3 -I tools/biology_check.py content/biology/problems/<id>.json
-# the format of a contribution ("Biology result: <id>" pull request), without running anything
-python3 -I tools/biology_evidence_check.py --author <login> --problem <id> evidence/biology/<id>/<login>-<n>/*
+# the format of a contribution ("Biology result: <id>" pull request), without running anything: paths are relative to --root
+python3 -I tools/biology_evidence_check.py --root <biology clone> --author <login> --problem <id> evidence/<id>/<login>-<n>/run.py ...
 # the same sandboxed re-run and exact comparison as physics
-bash tools/physics_run.sh evidence/biology/<id>/<login>-<n>
+bash tools/physics_run.sh <biology clone>/evidence/<id>/<login>-<n>
 ```
 
-Lean contributions go to `biology/statements/<id>.lean`, then `biology/proofs/<id>.lean`. Checked contributions are
-listed in `content/biology/results.json` and confirmed review findings in `content/biology/reviews.json`; only a
-signed-off Lean proof marks a biology problem settled.
+Lean contributions go to `Statements/<id>.lean`, then `proofs/<id>.lean`, in that repository. Only a signed-off Lean
+proof marks a biology problem settled.
 
 ## Licences
 
